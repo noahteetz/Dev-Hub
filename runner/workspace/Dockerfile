@@ -1,4 +1,4 @@
-ARG UV_VERSION=0.13.7
+ARG UV_VERSION=0.13.10
 FROM node:22-bookworm-slim AS node
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM eclipse-temurin:25-jdk-noble
@@ -17,10 +17,10 @@ RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/
     && apt-get update && apt-get install -y --no-install-recommends postgresql-${POSTGRES_MAJOR} \
     && rm -rf /var/lib/apt/lists/*
 # System libraries for headless Chromium. Projects install the browser matching their own Playwright version into $HOME.
-ARG PLAYWRIGHT_VERSION=1.65.0
+ARG PLAYWRIGHT_VERSION=1.65.1
 RUN npx --yes playwright@${PLAYWRIGHT_VERSION} install-deps chromium \
     && rm -rf /var/lib/apt/lists/* /root/.npm
-ARG GH_VERSION=2.103.3
+ARG GH_VERSION=2.106.0
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
        > /etc/apt/sources.list.d/github-cli.list \
@@ -28,15 +28,15 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o 
     && rm -rf /var/lib/apt/lists/*
 # Rust toolchain for all users; owned by the workspace user so rust-toolchain.toml and rustup target/component add work.
 # At runtime CARGO_HOME points into the home volume, so the registry cache and cargo install survive Stop/Resume.
-ARG RUST_VERSION=1.99.1
+ARG RUST_VERSION=1.100.1
 ENV RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
        | CARGO_HOME=/usr/local/cargo sh -s -- -y --no-modify-path --profile minimal \
          --default-toolchain ${RUST_VERSION} --component rustfmt,clippy,rust-analyzer \
     && rustup set auto-self-update disable \
     && chown -R 1000:1000 /usr/local/rustup /usr/local/cargo
-ARG CLAUDE_VERSION=2.1.322
-ARG CODEX_VERSION=0.167.1
+ARG CLAUDE_VERSION=2.1.332
+ARG CODEX_VERSION=0.172.0
 RUN npm install --global @anthropic-ai/claude-code@${CLAUDE_VERSION} @openai/codex@${CODEX_VERSION} \
     && npm cache clean --force
 RUN existing_user="$(getent passwd 1000 | cut -d: -f1)" \
