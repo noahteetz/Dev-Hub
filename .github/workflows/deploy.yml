@@ -83,6 +83,14 @@ jobs:
           tags: |
             ghcr.io/noahteetz/dev-hub/workspace:latest
             ghcr.io/noahteetz/dev-hub/workspace:${{ github.sha }}
+      - name: Build & push workspace Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./runner/docker
+          push: true
+          tags: |
+            ghcr.io/noahteetz/dev-hub/workspace-docker:latest
+            ghcr.io/noahteetz/dev-hub/workspace-docker:${{ github.sha }}
       - name: Build & push workspace egress image
         uses: docker/build-push-action@v6
         with:
@@ -122,13 +130,13 @@ jobs:
       # The stack file is part of this repository, so it is copied out on every
       # deploy. Editing it on the server instead lets the two drift apart, and a
       # change here would then silently never take effect.
-      - name: Copy the stack file to the server
+      - name: Copy the stack files to the server
         uses: appleboy/scp-action@v1
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
-          source: deploy/docker-compose.yml
+          source: deploy/docker-compose.yml,deploy/docker-compose.workspaces.yml
           target: /home/noahteetz/dev-hub
           strip_components: 1
 
@@ -141,6 +149,12 @@ jobs:
           script: |
             set -e
             cd /home/noahteetz/dev-hub
+            # The app runs in the rootless daemon of this user, the workspaces in the one of `devhub`.
+            export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock
             docker compose pull
             docker compose up -d
+            docker image prune -f
+            export DOCKER_HOST=unix:///run/devhub-docker/docker.sock
+            docker compose -f docker-compose.workspaces.yml pull
+            docker compose -f docker-compose.workspaces.yml up -d
             docker image prune -f

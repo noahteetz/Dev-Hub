@@ -1,23 +1,24 @@
 # Dev Hub production stack — runs under the `noahteetz` user on the server.
 # Lives at /home/noahteetz/dev-hub/docker-compose.yml
 #
-# No host ports are published: the server-wide Traefik (in /opt/proxy) reaches
-# these containers over the shared external `edge` network and terminates TLS.
+# Runs in the user's own rootless Docker daemon, not in the system one:
+#   export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock
+# The workspaces run in a separate daemon, see docker-compose.workspaces.yml.
+#
+# The server-wide Traefik (in /opt/proxy) terminates TLS and reaches the
+# containers on 172.17.0.1, an address that exists only inside the server. The
+# routes (/api to the backend, the rest to the SPA) are in
+# /opt/proxy/dynamic/noahteetz.yml.
 # The images are pulled from GHCR, built and pushed by the GitHub Actions
 # workflow. Postgres stays on an internal-only network with no route out.
 name: dev-hub
 
 networks:
-  edge:
-    external: true
+  web:
   private:
     internal: true
-  workspace-control:
-    internal: true
-  workspace-egress-public:
 
 volumes:
-  runner-state:
   postgres-data:
 
 services:
@@ -41,9 +42,8 @@ services:
       DEVHUB_AUTH_ENABLED: "true"
       # The public realm URL, exactly as it appears in the `iss` claim.
       DEVHUB_AUTH_ISSUER_URI: https://auth.teammegabyte.net/realms/dev-hub
-      # Signing keys are fetched container to container, so a Keycloak restart
-      # or a proxy hiccup cannot lock the API out of validating tokens.
-      DEVHUB_AUTH_JWK_SET_URI: http://keycloak:8080/realms/dev-hub/protocol/openid-connect/certs
+      # Keycloak runs in the system daemon, so its container name does not resolve here.
+      DEVHUB_AUTH_JWK_SET_URI: https://auth.teammegabyte.net/realms/dev-hub/protocol/openid-connect/certs
       DEVHUB_AUTH_CLIENT_ID: dev-hub-frontend
       # A token minted for another application in the same realm is refused.
       DEVHUB_AUTH_AUDIENCE: dev-hub-backend
@@ -52,13 +52,12 @@ services:
       DEVHUB_WORKSPACE_ENABLED: ${DEVHUB_WORKSPACE_ENABLED:-false}
       WORKSPACE_MAX_RUNNING_PER_USER: ${WORKSPACE_MAX_RUNNING_PER_USER:-2}
       WORKSPACE_MAX_PER_USER: ${WORKSPACE_MAX_PER_USER:-3}
-      DEVHUB_RUNNER_URL: http://runner:8090
+      DEVHUB_RUNNER_URL: http://172.17.0.1:14000
       DEVHUB_RUNNER_TOKEN: ${DEVHUB_RUNNER_TOKEN:-}
       DEVHUB_WORKSPACE_ORIGINS: https://dev-hub.noahteetz.de
     networks:
-      - edge
+      - web
       - private
-      - workspace-control
     depends_on:
       database:
         condition: service_healthy
@@ -68,33 +67,20 @@ services:
       timeout: 5s
       retries: 10
       start_period: 60s
-    labels:
-      - "traefik.enable=true"
-      - "traefik.docker.network=edge"
-      # /api/* goes to the backend, ahead of the catch-all SPA router.
-      - "traefik.http.routers.dev-hub-backend.rule=Host(`dev-hub.noahteetz.de`) && PathPrefix(`/api`)"
-      - "traefik.http.routers.dev-hub-backend.entrypoints=websecure"
-      - "traefik.http.routers.dev-hub-backend.tls.certresolver=myresolver"
-      - "traefik.http.routers.dev-hub-backend.priority=100"
-      - "traefik.http.services.dev-hub-backend.loadbalancer.server.port=8080"
+    ports:
+      - "172.17.0.1:16003:8080"
 
   frontend:
     image: ghcr.io/noahteetz/dev-hub/frontend:latest
     container_name: dev-hub-frontend
     restart: unless-stopped
     networks:
-      - edge
+      - web
     depends_on:
       backend:
         condition: service_healthy
-    labels:
-      - "traefik.enable=true"
-      - "traefik.docker.network=edge"
-      # Everything else on the host is the static single page app.
-      - "traefik.http.routers.dev-hub-frontend.rule=Host(`dev-hub.noahteetz.de`)"
-      - "traefik.http.routers.dev-hub-frontend.entrypoints=websecure"
-      - "traefik.http.routers.dev-hub-frontend.tls.certresolver=myresolver"
-      - "traefik.http.services.dev-hub-frontend.loadbalancer.server.port=80"
+    ports:
+      - "172.17.0.1:16004:80"
 
   database:
     image: postgres:18-alpine
@@ -113,54 +99,3 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-
-  runner:
-    image: ghcr.io/noahteetz/dev-hub/runner:latest
-    profiles: [workspaces]
-    restart: unless-stopped
-    environment:
-      DEVHUB_RUNNER_TOKEN: ${DEVHUB_RUNNER_TOKEN:-}
-      DEVHUB_BACKEND_URL: http://backend:8080
-      WORKSPACE_IMAGE: ghcr.io/noahteetz/dev-hub/workspace:latest
-      RUNNER_BROKER_DIR: /run/dev-hub-brokers
-      WORKSPACE_MAX_RUNNING: ${WORKSPACE_MAX_RUNNING:-2}
-      WORKSPACE_MAX_RUNNING_PER_USER: ${WORKSPACE_MAX_RUNNING_PER_USER:-2}
-      WORKSPACE_CPUS: ${WORKSPACE_CPUS:-2}
-      WORKSPACE_MEMORY_BYTES: ${WORKSPACE_MEMORY_BYTES:-4294967296}
-      WORKSPACE_PIDS: ${WORKSPACE_PIDS:-1024}
-      WORKSPACE_DISK_BYTES: ${WORKSPACE_DISK_BYTES:-21474836480}
-      RUNNER_MIN_FREE_BYTES: ${RUNNER_MIN_FREE_BYTES:-10737418240}
-      WORKSPACE_IDLE_SECONDS: ${WORKSPACE_IDLE_SECONDS:-1800}
-      WORKSPACE_MAX_RUNTIME_SECONDS: ${WORKSPACE_MAX_RUNTIME_SECONDS:-14400}
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - /run/dev-hub-brokers:/run/dev-hub-brokers
-      - runner-state:/data
-    networks: [workspace-control]
-    read_only: true
-    tmpfs: [/tmp]
-    security_opt: [no-new-privileges:true]
-    depends_on:
-      workspace-image:
-        condition: service_completed_successfully
-      workspace-egress:
-        condition: service_started
-    healthcheck:
-      test: [CMD, node, -e, "fetch('http://localhost:8090/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-
-  workspace-image:
-    image: ghcr.io/noahteetz/dev-hub/workspace:latest
-    profiles: [workspaces]
-    command: ["true"]
-    network_mode: none
-
-  workspace-egress:
-    image: ghcr.io/noahteetz/dev-hub/workspace-egress:latest
-    container_name: dev-hub-workspace-egress
-    profiles: [workspaces]
-    restart: unless-stopped
-    networks: [workspace-egress-public]
-    security_opt: [no-new-privileges:true]

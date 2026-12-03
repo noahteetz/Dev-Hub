@@ -144,3 +144,31 @@ test('a checkout already over the disk budget at start keeps running so it can b
   assert.equal(meta.status, 'STOPPED');
   assert.match(meta.reason, /^Disk budget exceeded \(7\.5 GiB of 5\.0 GiB\)/);
 });
+test('a Docker sidecar is refused unless the daemon is rootless', async t => {
+  const fs = await import('node:fs/promises'), os = await import('node:os'), path = await import('node:path');
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'devhub-rootless-'));
+  t.after(() => fs.rm(directory, {recursive: true, force: true}));
+  let options = ['name=seccomp,profile=builtin', 'name=cgroupns'];
+  const docker = {request: async (_method, url) => url === '/info' ? {SecurityOptions: options} : []};
+  const manager = new Manager({docker, data: directory, brokersRoot: path.join(directory, 'brokers'), token: 'test', dockerImage: 'dind'});
+  await assert.rejects(manager.initialize(), /rootless/);
+  options = [...options, 'name=rootless'];
+  await manager.initialize();
+});
+test('the Docker sidecar shares the workspace network, gets no AI logins and reports named volumes', async () => {
+  const id = '11111111-2222-3333-4444-555555555555', created = [];
+  let running = null;
+  const docker = {inspect: async () => running, remove: async () => { running = null; },
+    exec: async () => ({code: 0, output: `/var/lib/docker/volumes/shop_db-data\n/var/lib/docker/volumes/${'a'.repeat(64)}\n`}),
+    request: async (_method, url, body) => { if (url.startsWith('/containers/create')) created.push(body); return {Id: 'sidecar'}; }};
+  const manager = new Manager({docker, token: 'test', dockerImage: 'dind'});
+  await manager.ensureDocker({id, ownerId: 1}, 'workspace-1');
+  assert.equal(created[0].HostConfig.NetworkMode, 'container:workspace-1');
+  assert.equal(created[0].HostConfig.Mounts.some(m => m.Target === '/profiles' || m.Target === '/run/git'), false);
+  running = {Id: 'sidecar', State: {Running: true}, HostConfig: {NetworkMode: 'container:workspace-1'}};
+  await manager.ensureDocker({id, ownerId: 1}, 'workspace-1');
+  assert.equal(created.length, 1);
+  assert.deepEqual(await manager.dockerVolumes(id), ['shop_db-data']);
+  await manager.ensureDocker({id, ownerId: 1}, 'workspace-2'); // a recreated workspace has a new network namespace
+  assert.equal(created[1].HostConfig.NetworkMode, 'container:workspace-2');
+});
