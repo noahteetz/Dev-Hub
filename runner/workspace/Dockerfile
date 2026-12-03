@@ -1,11 +1,15 @@
 ARG UV_VERSION=0.13.10
 FROM node:22-bookworm-slim AS node
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+FROM docker:29.10.1-cli AS docker
 FROM eclipse-temurin:25-jdk-noble
 COPY --from=node /usr/local/ /usr/local/
 # uv/uvx as Python package manager: system pip is blocked by PEP 668, so packages go into venvs (uv venv, python3 -m venv)
 # or are run as tools (uvx, uv tool install -> ~/.local/bin). Cache and uv-managed Pythons live in the home volume.
 COPY --from=uv /uv /uvx /usr/local/bin/
+# Docker CLI with compose and buildx; the daemon runs next to the workspace (see runner/docker).
+COPY --from=docker /usr/local/bin/docker /usr/local/bin/
+COPY --from=docker /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 RUN apt-get update && apt-get install -y --no-install-recommends git tmux curl ca-certificates python3 python3-venv python3-dev procps \
        jq ripgrep make zip unzip xz-utils sqlite3 libicu74 build-essential pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -45,7 +49,7 @@ RUN existing_user="$(getent passwd 1000 | cut -d: -f1)" \
 COPY bootstrap.sh profile-init.sh profile-shell.sh /usr/local/bin/
 COPY devhub-postgres.sh /usr/local/bin/devhub-postgres
 COPY terminal-launcher-version /usr/local/share/devhub-terminal-version
-COPY devhub-bashrc /usr/local/share/devhub-bashrc
+COPY devhub-bashrc docker-config.json /usr/local/share/
 COPY tmux.conf /etc/tmux.conf
 COPY git-credential.mjs /usr/local/bin/devhub-git-credential
 COPY gh-wrapper.sh /usr/local/bin/gh

@@ -72,6 +72,9 @@ export class Manager {
     this.data = options.data || process.env.RUNNER_DATA_DIR || '/data';
     this.brokersRoot = options.brokersRoot || process.env.RUNNER_BROKER_DIR || '/run/dev-hub-brokers';
     this.image = options.image || process.env.WORKSPACE_IMAGE || 'devhub-workspace:local';
+    // A private Docker daemon per workspace. Its container is privileged, so it is only allowed inside a rootless daemon.
+    this.dockerImage = options.dockerImage ?? process.env.WORKSPACE_DOCKER_IMAGE ?? '';
+    this.allowRootful = options.allowRootful === true; // integration tests on throwaway machines only
     this.proxyContainer = options.proxyContainer || process.env.EGRESS_PROXY_CONTAINER || 'dev-hub-workspace-egress';
     this.backend = options.backend || process.env.DEVHUB_BACKEND_URL || 'http://backend:8080';
     this.token = options.token || process.env.DEVHUB_RUNNER_TOKEN;
@@ -81,6 +84,7 @@ export class Manager {
     this.ownerSerial = new Serial();
     this.cpu = number(process.env.WORKSPACE_CPUS, 2, 0.25, 16);
     this.memory = number(process.env.WORKSPACE_MEMORY_BYTES, 4294967296, 536870912, 34359738368);
+    this.dockerMemory = number(process.env.WORKSPACE_DOCKER_MEMORY_BYTES || undefined, this.memory, 536870912, 34359738368);
     this.pids = number(process.env.WORKSPACE_PIDS, 1024, 64, 32768);
     this.diskBudget = number(process.env.WORKSPACE_DISK_BYTES, 21474836480, 104857600, 107374182400);
     this.minFree = number(process.env.RUNNER_MIN_FREE_BYTES, 10737418240, 0, 107374182400);
@@ -89,6 +93,9 @@ export class Manager {
     this.activity = new Map(); this.serial = new Serial(); this.brokers = new Map(); this.connections = new Map();
   }
   async initialize() {
+    if (this.dockerImage && !this.allowRootful
+        && !(await this.docker.request('GET', '/info')).SecurityOptions?.some(option => option === 'name=rootless'))
+      throw new Error('WORKSPACE_DOCKER_IMAGE requires a rootless Docker daemon');
     await fs.mkdir(this.data, {recursive: true, mode: 0o700});
     await fs.mkdir(this.brokersRoot, {recursive: true, mode: 0o700});
     for (const meta of await this.all()) if (meta.status === 'RUNNING') await this.broker(meta);
@@ -97,7 +104,7 @@ export class Manager {
       const id = container.Labels?.['devhub.workspace'];
       if (!id) continue;
       const meta = await this.read(id);
-      if (!meta || !(container.Names || []).some(n => n === '/' + this.name(id)))
+      if (!meta || !(container.Names || []).some(n => n === '/' + this.name(id) || n === '/' + this.sidecar(id)))
         await this.docker.remove(container.Id); // orphan compute only; never remove its data volumes
     }
   }
@@ -127,6 +134,7 @@ export class Manager {
     return 'devhub-profiles-user-' + owner;
   }
   name(id, check = false) { return (check ? 'devhub-check-' : 'devhub-ws-') + uuid(id); }
+  sidecar(id) { return 'devhub-docker-' + uuid(id); } // container and data volume of the workspace's own Docker
   network(id) { return 'devhub-net-' + uuid(id); }
   async broker(meta) {
     if (this.brokers.has(meta.id)) return;
@@ -203,7 +211,7 @@ export class Manager {
         'HTTP_PROXY=http://egress:3128', 'HTTPS_PROXY=http://egress:3128', 'http_proxy=http://egress:3128',
         'https_proxy=http://egress:3128', 'NO_PROXY=localhost,127.0.0.1,::1', 'no_proxy=localhost,127.0.0.1,::1', 'NODE_USE_ENV_PROXY=1',
         'JAVA_TOOL_OPTIONS=-Dhttp.proxyHost=egress -Dhttp.proxyPort=3128 -Dhttps.proxyHost=egress -Dhttps.proxyPort=3128',
-        'GIT_TERMINAL_PROMPT=0'],
+        'GIT_TERMINAL_PROMPT=0', ...(this.dockerImage && !check && !init ? ['DOCKER_HOST=tcp://127.0.0.1:2375'] : [])],
       Labels: {'devhub.managed': 'true', 'devhub.workspace': meta.id, 'devhub.owner': String(meta.ownerId), 'devhub.check': String(check)},
       HostConfig: {Mounts: this.mounts(meta, !init), NetworkMode: init ? 'none' : this.network(meta.id),
         ReadonlyRootfs: true, CapDrop: ['ALL'], CapAdd: init ? ['CHOWN', 'DAC_OVERRIDE', 'FOWNER'] : [],
@@ -225,6 +233,33 @@ export class Manager {
       if (result.code !== 0) throw new Error('Volume initialization failed');
     } finally { await this.docker.remove(container.Id); }
   }
+  async ensureDocker(meta, workspace) {
+    if (!this.dockerImage) return;
+    const name = this.sidecar(meta.id), network = 'container:' + workspace;
+    const existing = await this.docker.inspect(name);
+    if (existing?.State.Running && existing.HostConfig.NetworkMode === network) return;
+    if (existing) await this.docker.remove(name);
+    await this.docker.request('POST', '/volumes/create', {Name: name, Labels: {'devhub.managed': 'true'}});
+    const value = await this.docker.request('POST', '/containers/create?name=' + name, {Image: this.dockerImage,
+      Labels: {'devhub.managed': 'true', 'devhub.workspace': meta.id, 'devhub.owner': String(meta.ownerId), 'devhub.docker': 'true'},
+      // The shared network namespace puts published ports on the workspace's localhost and leaves the egress proxy as the only way out.
+      // Checkout and home sit at the same paths as in the workspace, so bind mounts work. AI logins are not mounted.
+      HostConfig: {Privileged: true, NetworkMode: network, Init: true, Mounts: [
+        {Type: 'volume', Source: name, Target: '/var/lib/docker'},
+        {Type: 'volume', Source: this.volume(meta.id), Target: '/workspace'},
+        {Type: 'volume', Source: this.home(meta.id), Target: '/home/workspace'}],
+        Memory: this.dockerMemory, MemorySwap: this.dockerMemory, NanoCpus: Math.round(this.cpu * 1e9), PidsLimit: this.pids * 2,
+        LogConfig: {Type: 'local', Config: {'max-size': '1m', 'max-file': '2'}}}});
+    await this.docker.request('POST', '/containers/' + value.Id + '/start');
+  }
+  // Named volumes hold data such as databases; images, containers and anonymous volumes can be recreated.
+  async dockerVolumes(id) {
+    if (!this.dockerImage || !(await this.docker.inspect(this.sidecar(id)))?.State.Running) return null;
+    const result = await this.docker.exec(this.sidecar(id), ['find', '/var/lib/docker/volumes', '-mindepth', '1', '-maxdepth', '1', '-type', 'd'],
+      {workingDir: '/', user: '0:0'});
+    if (result.code !== 0) return null;
+    return result.output.split('\n').map(line => path.posix.basename(line.trim())).filter(name => name && !/^[0-9a-f]{64}$/.test(name));
+  }
   async container(meta, check = false) {
     const name = this.name(meta.id, check);
     let existing = await this.docker.inspect(name);
@@ -235,6 +270,7 @@ export class Manager {
       await this.docker.request('POST', '/containers/' + value.Id + '/start');
       existing = await this.docker.inspect(name);
     }
+    if (!check) await this.ensureDocker(meta, existing.Id);
     return existing.Id;
   }
   async start(input) {
@@ -281,6 +317,8 @@ export class Manager {
   async stopRuntime(meta) {
     this.activity.delete(meta.id);
     for (const [key, connection] of this.connections) if (key.startsWith(meta.id + ':')) { connection.close(); this.connections.delete(key); }
+    meta.dockerVolumes = await this.dockerVolumes(meta.id).catch(() => null) ?? meta.dockerVolumes;
+    await this.docker.remove(this.sidecar(meta.id));
     await this.docker.remove(this.name(meta.id)); await this.docker.remove(this.name(meta.id, true));
     await this.cleanNetwork(meta.id); await this.closeBroker(meta.id);
     meta.status = 'STOPPED'; meta.terminals = []; await this.write(meta);
@@ -309,12 +347,14 @@ export class Manager {
     const container = await this.docker.inspect(this.name(id));
     const result = {status: container?.State.Running ? 'RUNNING' : meta?.status === 'DELETED' ? 'DELETED' : 'STOPPED',
       memoryBytes: 0, cpuPercent: 0, diskBytes: meta?.diskBytes || 0, lastActivityAt: meta?.lastActivityAt || null, reason: meta?.reason || ''};
-    if (container?.State.Running) {
-      const stats = await this.docker.request('GET', '/containers/' + container.Id + '/stats?stream=false');
-      result.memoryBytes = Math.max(0, (stats.memory_stats?.usage || 0) - (stats.memory_stats?.stats?.inactive_file || 0));
+    const sidecar = this.dockerImage && container?.State.Running ? await this.docker.inspect(this.sidecar(id)) : null;
+    for (const part of [container, sidecar]) {
+      if (!part?.State.Running) continue;
+      const stats = await this.docker.request('GET', '/containers/' + part.Id + '/stats?stream=false');
+      result.memoryBytes += Math.max(0, (stats.memory_stats?.usage || 0) - (stats.memory_stats?.stats?.inactive_file || 0));
       const cpu = (stats.cpu_stats?.cpu_usage?.total_usage || 0) - (stats.precpu_stats?.cpu_usage?.total_usage || 0);
       const system = (stats.cpu_stats?.system_cpu_usage || 0) - (stats.precpu_stats?.system_cpu_usage || 0);
-      result.cpuPercent = system > 0 ? cpu / system * (stats.cpu_stats?.online_cpus || 1) * 100 : 0;
+      result.cpuPercent += system > 0 ? cpu / system * (stats.cpu_stats?.online_cpus || 1) * 100 : 0;
     }
     return result;
   }
@@ -344,12 +384,17 @@ export class Manager {
       const scratch = await this.docker.exec(container, ['find', '/workspace', '-mindepth', '1', '-maxdepth', '1',
         ...repositories.flatMap(checkout => ['!', '-name', checkout.directory]), '-print'], {workingDir: '/workspace'});
       const home = await this.docker.exec(container, ['find', '/home/workspace', '-mindepth', '1', '-maxdepth', '1',
-        '!', '-name', '.gitconfig', '!', '-name', '.bash_history', '!', '-name', '.bashrc', '!', '-name', '.profile', '!', '-name', '.bash_logout', '-print'], {workingDir: '/workspace'});
+        '!', '-name', '.gitconfig', '!', '-name', '.bash_history', '!', '-name', '.bashrc', '!', '-name', '.profile', '!', '-name', '.bash_logout', '!', '-name', '.docker', '-print'], {workingDir: '/workspace'});
       if (scratch.code !== 0 || home.code !== 0) {
         report.safe = false; report.known = false; report.warnings.push('Files outside the checkout could not be checked');
       } else if ((scratch.output + home.output).trim()) {
         report.safe = false; report.warnings.push('Files outside the Git checkout are not saved upstream');
         report.changedFiles.push(...(scratch.output + home.output).trim().split('\n').slice(0, 50));
+      }
+      const volumes = await this.dockerVolumes(meta.id) ?? meta.dockerVolumes ?? [];
+      if (volumes.length) {
+        report.safe = false; report.warnings.push('Docker volumes are not saved upstream');
+        report.changedFiles.push(...volumes.slice(0, 50).map(name => 'Docker volume ' + name));
       }
       return report;
     }
@@ -367,7 +412,7 @@ export class Manager {
       await this.stopRuntime(meta); // freeze writers before the final check
       if (input.discard) { if (input.confirmation !== id) throw new Error('Explicit discard confirmation required'); }
       else if (!meta.initialized || !(await this.report(meta)).safe) throw new Error('Deletion blocked by Git state');
-      for (const name of [this.volume(id), this.home(id)]) {
+      for (const name of [this.volume(id), this.home(id), this.sidecar(id)]) {
         try { await this.docker.request('DELETE', '/volumes/' + name); } catch (e) { if (e.status !== 404) throw e; }
       }
       meta.status = 'DELETED'; meta.terminals = []; await this.write(meta);
@@ -530,7 +575,15 @@ export class Manager {
         // A deploy can recreate the egress proxy, and the new container joins no
         // existing workspace network. A missing proxy must not skip the limits below.
         await this.ensureNetwork(meta.id).catch(() => {});
-        const disk = await this.docker.exec(container.Id, ['du', '-sb', '/workspace', '/home/workspace'], {workingDir: '/workspace'});
+        await this.ensureDocker(meta, container.Id).catch(() => {});
+        // Containers of the workspace write files as root, which only its Docker sidecar can measure.
+        let disk = {code: 1};
+        if (this.dockerImage) {
+          disk = await this.docker.exec(this.sidecar(meta.id), ['du', '-sxb', '/workspace', '/home/workspace', '/var/lib/docker'],
+            {workingDir: '/', user: '0:0'}).catch(() => disk);
+          current.dockerVolumes = await this.dockerVolumes(meta.id).catch(() => null) ?? current.dockerVolumes;
+        }
+        if (disk.code !== 0) disk = await this.docker.exec(container.Id, ['du', '-sb', '/workspace', '/home/workspace'], {workingDir: '/workspace'});
         if (disk.code === 0) current.diskBytes = disk.output.trim().split('\n').reduce((sum, line) => sum + (Number(line.split(/\s+/)[0]) || 0), 0);
         // A checkout that is already over budget when it starts would otherwise stop within one
         // maintenance cycle, before anyone can clean it up. It may run with limited extra room.

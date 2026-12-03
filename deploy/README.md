@@ -1,7 +1,7 @@
 # Deploying Dev Hub
 
 Dev Hub runs at `https://dev-hub.noahteetz.de` on the same server as the other
-applications: no published ports, one shared Traefik in `/opt/proxy` that
+applications: no public ports, one shared Traefik in `/opt/proxy` that
 terminates TLS, and one shared Keycloak in `/opt/keycloak` that owns every
 login. GitHub Actions builds the images, pushes them to GHCR, and restarts the
 stack over SSH.
@@ -71,6 +71,16 @@ mkdir -p ~/dev-hub
 chmod 600 ~/dev-hub/.env
 ```
 
+Nothing here needs root or the server's main Docker daemon:
+
+| Daemon | Stack | Socket |
+| --- | --- | --- |
+| Rootless, user `noahteetz` | `docker-compose.yml`: frontend, backend, database | `/run/user/<uid>/docker.sock` |
+| Rootless, user `devhub` (no login) | `docker-compose.workspaces.yml`: runner and workspaces | `/run/devhub-docker/docker.sock` |
+
+Both daemons use address ranges other than 172.16.0.0/12 for their containers,
+because backend and runner reach each other on the server's 172.17.0.1.
+
 `docker-compose.yml` is not copied by hand. Every deploy sends the file from
 this repository to the server first, so the two cannot drift apart. Change the
 stack by editing `deploy/docker-compose.yml` and pushing, never by editing the
@@ -100,8 +110,8 @@ deployments use:
 | `DEPLOY_USER` | `noahteetz` |
 | `DEPLOY_SSH_KEY` | The private key of the deploy key in that account |
 
-Every push to `main` that touches `backend/`, `frontend/` or `deploy/` runs the
-test suites, builds both images, and restarts the stack. The server is already
+Every push to `main` that touches `backend/`, `frontend/`, `runner/` or `deploy/` runs
+the test suites, builds the images, and restarts both stacks. The server is already
 logged in to GHCR, so `docker compose pull` works without further setup.
 
 ## Checking a deployment

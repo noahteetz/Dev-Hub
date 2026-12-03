@@ -29,7 +29,8 @@ test('real Docker: clone, private profiles, terminal reconnect, stop/resume, lim
   await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
   process.env.RUNNER_MIN_FREE_BYTES = '0';
   const manager = new Manager({data: path.join(root, 'data'), brokersRoot: path.join(root, 'brokers'),
-    image: 'devhub-workspace:ci', proxyContainer: 'devhub-ci-proxy',
+    image: 'devhub-workspace:ci', dockerImage: 'devhub-workspace-docker:ci',
+    allowRootful: process.env.DEVHUB_TEST_ROOTLESS !== 'true', proxyContainer: 'devhub-ci-proxy',
     backend: 'http://127.0.0.1:' + backend.address().port, token});
   await manager.initialize();
   const exec = manager.docker.exec.bind(manager.docker);
@@ -46,7 +47,7 @@ test('real Docker: clone, private profiles, terminal reconnect, stop/resume, lim
   const otherId = randomUUID();
   t.after(async () => {
     try { await manager.stop(id, 100); } catch {}
-    for (const name of [manager.volume(id), manager.home(id), manager.profiles(ownerId), manager.volume(otherId), manager.home(otherId), manager.profiles(otherOwner)]) {
+    for (const name of [manager.volume(id), manager.home(id), manager.sidecar(id), manager.profiles(ownerId), manager.volume(otherId), manager.home(otherId), manager.profiles(otherOwner)]) {
       try { await manager.docker.request('DELETE', '/volumes/' + name); } catch {}
     }
     backend.closeAllConnections(); await new Promise(resolve => backend.close(resolve));
@@ -76,6 +77,23 @@ test('real Docker: clone, private profiles, terminal reconnect, stop/resume, lim
   // Python packages go into venvs (system pip is externally managed): uv installs from PyPI, python3 -m venv brings its own pip.
   assert.equal((await read('bash', '-c', 'dir="$(mktemp -d -p "$HOME")" && trap "rm -rf $dir" EXIT && cd "$dir" && uv venv --quiet && uv pip install --quiet iniconfig && .venv/bin/python -c "import iniconfig" && python3 -m venv std && std/bin/pip --version')).code, 0);
   assert.equal((await read('bash', '-c', 'devhub-postgres start ci && psql "$(devhub-postgres url ci)" -Atc "select 1" && devhub-postgres reset')).code, 0);
+  // Docker in the workspace: own daemon, checkout as bind mount, ports on localhost, internet only through the proxy.
+  assert.equal((await read('bash', '-c', 'for i in $(seq 60); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1')).code, 0);
+  const docker = async script => {
+    const result = await read('bash', '-c', 'set -e; dir="$(mktemp -d -p "$HOME")"; trap "rm -rf $dir" EXIT; cd "$dir"; ' + script);
+    if (result.code !== 0) process.stderr.write('Docker in workspace: ' + result.output.slice(-2000) + '\n');
+    return result;
+  };
+  assert.match((await docker('echo from-checkout > a.txt; docker run --rm -v "$PWD:/x" alpine:3.22 cat /x/a.txt')).output, /from-checkout/);
+  assert.match((await docker('printf "FROM alpine:3.22\\nRUN apk add --no-cache jq\\n" > Dockerfile; docker build -q -t ci-build . && docker run --rm ci-build jq --version')).output, /jq-1/);
+  assert.equal((await docker(`printf 'services:\\n  web:\\n    image: nginx:alpine\\n    ports: ["8088:80"]\\n    volumes: ["data:/data"]\\nvolumes:\\n  data:\\n' > compose.yml
+    docker compose -p ci up -d && for i in $(seq 20); do curl -sf -o /dev/null http://localhost:8088/ && exit 0; sleep 0.5; done; exit 1`)).code, 0);
+  assert.notEqual((await docker('docker run --rm -e http_proxy= -e HTTP_PROXY= alpine:3.22 wget -T 4 -qO- http://1.1.1.1')).code, 0);
+  assert.equal((await docker('docker run --rm alpine:3.22 wget -T 4 -O- http://169.254.169.254 2>&1 | grep -q 403')).code, 0);
+  assert.equal((await docker('docker run --rm -v /:/host alpine:3.22 ls /host/profiles')).code === 0, false, 'AI logins stay outside the Docker sidecar');
+  assert.ok((await manager.git(id)).changedFiles.includes('Docker volume ci_data'));
+  assert.equal((await docker('docker compose -p ci down -v')).code, 0);
+  assert.equal((await manager.git(id)).changedFiles.some(file => file.startsWith('Docker volume')), false);
   await manager.initVolumes({id: otherId, ownerId: otherOwner});
   const isolated = await manager.docker.request('POST', '/containers/create', manager.config({id: otherId, ownerId: otherOwner}, {init: true}));
   try {
@@ -133,6 +151,7 @@ RC`)).code, 0);
   await assert.rejects(manager.delete(id, {generation: 2, discard: false, confirmation: ''}));
   assert.ok(await manager.docker.request('GET', '/volumes/' + manager.volume(id)));
   await manager.start({...input, generation: 3});
+  assert.equal((await read('bash', '-c', 'for i in $(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done; docker image inspect ci-build >/dev/null')).code, 0, 'images survive stop and resume');
   assert.equal((await read('cat', 'ci-file.txt')).output.trim(), 'retained');
   assert.equal((await read('cat', '/profiles/codex/' + profile + '/login.json')).output.trim(), 'saved-login');
   await manager.maintain();

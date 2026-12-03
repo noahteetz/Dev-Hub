@@ -111,7 +111,7 @@ test('three real checkouts use independent branches, survive resume and all bloc
   await f.git('repo-3-api', 'push', f.remotes.get(repositories[2].repositoryUrl), 'trunk');
   assert.equal((await f.manager.git(input.id)).safe, true);
   await f.manager.delete(input.id, {generation: 5, discard: false});
-  assert.equal(f.removedVolumes.length, 2);
+  assert.equal(f.removedVolumes.length, 3);
 });
 
 test('partial provisioning retries only incomplete clones and rejects changed checkout snapshots', async t => {
