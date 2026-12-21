@@ -1,7 +1,7 @@
-ARG UV_VERSION=0.13.10
-FROM node:22-bookworm-slim AS node
+ARG UV_VERSION=0.14.0
+FROM node:26-bookworm-slim AS node
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
-FROM docker:29.10.1-cli AS docker
+FROM docker:29.10.2-cli AS docker
 FROM eclipse-temurin:25-jdk-noble
 COPY --from=node /usr/local/ /usr/local/
 # uv/uvx as Python package manager: system pip is blocked by PEP 668, so packages go into venvs (uv venv, python3 -m venv)
@@ -21,10 +21,10 @@ RUN curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/
     && apt-get update && apt-get install -y --no-install-recommends postgresql-${POSTGRES_MAJOR} \
     && rm -rf /var/lib/apt/lists/*
 # System libraries for headless Chromium. Projects install the browser matching their own Playwright version into $HOME.
-ARG PLAYWRIGHT_VERSION=1.65.1
+ARG PLAYWRIGHT_VERSION=1.66.1
 RUN npx --yes playwright@${PLAYWRIGHT_VERSION} install-deps chromium \
     && rm -rf /var/lib/apt/lists/* /root/.npm
-ARG GH_VERSION=2.106.0
+ARG GH_VERSION=2.108.0
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
        > /etc/apt/sources.list.d/github-cli.list \
@@ -39,8 +39,8 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
          --default-toolchain ${RUST_VERSION} --component rustfmt,clippy,rust-analyzer \
     && rustup set auto-self-update disable \
     && chown -R 1000:1000 /usr/local/rustup /usr/local/cargo
-ARG CLAUDE_VERSION=2.1.332
-ARG CODEX_VERSION=0.172.0
+ARG CLAUDE_VERSION=2.1.353
+ARG CODEX_VERSION=0.179.0
 RUN npm install --global @anthropic-ai/claude-code@${CLAUDE_VERSION} @openai/codex@${CODEX_VERSION} \
     && npm cache clean --force
 RUN existing_user="$(getent passwd 1000 | cut -d: -f1)" \
